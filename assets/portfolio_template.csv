@@ -1,0 +1,4 @@
+ticker,sector,risk_level,price,shares,target_weight_pct,preco_medio
+HGLG11,Logística,Medio,12.50,100,10.0,12.50
+KNRI11,Hibrido,Baixo,15.20,80,10.0,15.20
+XPML11,Títulos e Val. Mob.,Alto,10.00,120,10.0,10.00
