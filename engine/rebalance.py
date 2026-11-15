@@ -26,6 +26,30 @@ def money_ceil(value: float) -> float:
     return ceil(value * 100) / 100
 
 
+def _is_low_priority(risk_level: object) -> bool:
+    """Risco Alto entra por último no aporte."""
+    return str(risk_level or "").strip().lower() == "alto"
+
+
+def _low_priority_mask(df: pd.DataFrame) -> pd.Series:
+    if "risk_level" not in df.columns:
+        return pd.Series(False, index=df.index)
+    return df["risk_level"].map(_is_low_priority)
+
+
+def _shares_to_buy(gap: float, price: float, remaining: float, round_quotes: bool) -> int:
+    """Cotas compráveis com o caixa restante, sem passar do gap e sem vender."""
+    if price <= 0 or remaining <= 0 or gap <= 0:
+        return 0
+    raw_shares = floor(min(gap, remaining) / price)
+    if not round_quotes:
+        return int(raw_shares)
+    rounded = round_to_multiple_of_5(int(raw_shares))
+    while rounded * price > remaining and rounded >= 0:
+        rounded -= 5
+    return max(rounded, 0)
+
+
 # -----------------------------------------------------------------------------
 # Um único mês de rebalanceamento
 # -----------------------------------------------------------------------------
@@ -65,22 +89,22 @@ def _rebalance_one_month(
         (df["target_value"] - df["current_value"]).clip(lower=0).apply(money_ceil)
     )
 
-    # Prioridade por gap_ratio (maior desvio primeiro)
+    # Maior desvio primeiro. Risco Alto fica fora do aporte automático.
     df["gap_ratio"] = df["investment_gap"] / df["target_value"].replace(0, 1)
-    df = df.sort_values("gap_ratio", ascending=False).reset_index(drop=True)
+    df["_low_priority"] = _low_priority_mask(df)
+    df = df.sort_values(
+        ["_low_priority", "gap_ratio"], ascending=[True, False]
+    ).reset_index(drop=True)
 
-    # Distribuição do aporte (aporte_mensal = valor MÍNIMO a investir no mês)
+    # Distribuição do aporte (aporte_mensal = valor MÍNIMO a investir no mês).
+    # Risco Alto fica de fora: o dinheiro vai para os demais, mesmo que isso passe do alvo deles.
     remaining = float(aporte_mensal)
     buy_shares = []
     for _, row in df.iterrows():
-        raw_shares = floor(min(row["investment_gap"], remaining) / row["price"])
-        if round_quotes:
-            rounded = round_to_multiple_of_5(int(raw_shares))
-            while rounded * row["price"] > remaining and rounded >= 0:
-                rounded -= 5
-            buy_qty = max(rounded, 0)
-        else:
-            buy_qty = int(raw_shares)
+        if row["_low_priority"]:
+            buy_shares.append(0)
+            continue
+        buy_qty = _shares_to_buy(row["investment_gap"], row["price"], remaining, round_quotes)
         buy_shares.append(buy_qty)
         remaining -= buy_qty * row["price"]
 
@@ -88,14 +112,15 @@ def _rebalance_one_month(
     df["value_to_invest"] = (df["buy_shares"] * df["price"]).apply(money_ceil)
     total_invested = money_ceil(df["value_to_invest"].sum())
 
-    # Garantir mínimo: aporte_mensal é SEMPRE o valor mínimo investido no mês (ou mais)
-    increment = 5 if round_quotes else 1
+    # Garantir mínimo: aporte_mensal é SEMPRE o valor mínimo investido no mês (ou mais).
+    # O complemento fica nos ativos de prioridade normal.
     while total_invested < aporte_mensal:
         df["_remaining_gap"] = (df["investment_gap"] - df["value_to_invest"]).clip(lower=0)
-        if df["_remaining_gap"].max() > 0:
-            idx = df["_remaining_gap"].idxmax()
+        pool = df.loc[~df["_low_priority"]] if (~df["_low_priority"]).any() else df
+        if pool["_remaining_gap"].max() > 0:
+            idx = pool["_remaining_gap"].idxmax()
         else:
-            idx = df["target_weight"].idxmax()
+            idx = pool["target_weight"].idxmax()
         price = df.loc[idx, "price"]
         shortfall = aporte_mensal - total_invested
         add_qty = max(1, int(ceil(shortfall / price)))
@@ -106,7 +131,7 @@ def _rebalance_one_month(
         df.loc[idx, "buy_shares"] += add_qty
         df.loc[idx, "value_to_invest"] = money_ceil(df.loc[idx, "buy_shares"] * price)
         total_invested = money_ceil(df["value_to_invest"].sum())
-    df.drop(columns=["_remaining_gap"], inplace=True, errors="ignore")
+    df.drop(columns=["_remaining_gap", "_low_priority"], inplace=True, errors="ignore")
 
     # Estado final do mês (cotas nunca diminuem)
     df["shares"] = df["shares"] + df["buy_shares"]

@@ -18,6 +18,7 @@ Aplicativo **Streamlit** para rebalanceamento de carteira de FIIs (Fundos Imobil
 - **Saúde da carteira:** indicadores de concentração (HHI), desvio do alvo e diversificação setorial
 - **Atualização de preços** via Yahoo Finance (B3, sufixo .SA)
 - **Exportação** da simulação (Excel/CSV)
+- **Assistente local (Ollama):** comentários sobre a carteira, a recomendação e a simulação, sem sair da máquina
 
 ---
 
@@ -69,7 +70,9 @@ invest_script/
 ├── storage/
 │   └── db.py               # Persistência SQLite (carteiras, aportes, metas)
 ├── integrations/
-│   └── prices.py           # Cotações e dividendos (Yahoo Finance)
+│   ├── prices.py           # Cotações e dividendos (Yahoo Finance)
+│   ├── ollama.py           # Cliente do Ollama local (assistente)
+│   └── research.py         # Notícias em cache para o assistente
 ├── assets/
 │   └── portfolio_template.csv   # Modelo de CSV para upload
 ├── data/                    # Criado automaticamente; banco portfolio.db
@@ -100,3 +103,17 @@ Exemplo (veja `assets/portfolio_template.csv`):
 - Dependências: `pandas`, `plotly`, `streamlit`, `openpyxl`, `yfinance` (ver `requirements.txt`)
 
 Cotações e dividendos vêm do **Yahoo Finance** (símbolos B3 com sufixo .SA). O app não grava dados na nuvem; tudo fica local (SQLite em **data/**).
+
+---
+
+## Assistente com Ollama local
+
+A aba **Assistente** fala com o [Ollama](https://ollama.com) na sua máquina (`http://127.0.0.1:11434`). O app usa a API HTTP, sem pacote extra. A sidebar mostra **Ollama conectado** ou **indisponível**. Sem o Ollama, carteira, aporte, simulação e patrimônio seguem iguais.
+
+Com ele aberto, o modelo comenta os números da carteira selecionada (pesos, desvios, meta, última recomendação e simulação da sessão). Em **Início** e **Recomendação de aporte** dá para pedir essa leitura; o texto aparece na aba Assistente.
+
+Notícias da carteira ficam em cache no SQLite. O botão **Atualizar notícias** busca manchetes no Google Notícias e no Yahoo Finance e funciona com o Ollama fechado. Com `nomic-embed-text` instalado, a pergunta escolhe os trechos por similaridade; sem esse modelo, a escolha é por ticker e palavras. A opção **Incluir notícias da carteira** vem ligada. O modelo só cita o que foi recuperado, com a data, e isso não muda a lista de compras. Ativos de risco Alto continuam fora do aporte automático.
+
+Se o Ollama estiver em outro endereço, defina `OLLAMA_HOST` antes de abrir o app, ou altere o host no expander **Conexão**.
+
+O modelo padrão de conversa é **qwen3:14b**, quando ele está instalado. Modelos só de embedding não entram no seletor de chat. Modelos de código continuam selecionáveis.

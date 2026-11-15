@@ -16,6 +16,25 @@ import streamlit as st
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from engine.rebalance import run_simulation
+from integrations.ollama import (
+    OllamaError,
+    build_messages,
+    build_portfolio_context,
+    chat_models,
+    default_model,
+    default_host,
+    embedding_model,
+    iter_chat,
+    list_models,
+)
+from integrations.research import (
+    embed_missing,
+    format_snippets,
+    format_sources_markdown,
+    list_recent,
+    refresh_news,
+    retrieve,
+)
 from datetime import date
 from storage.db import (
     save_portfolio,
@@ -89,6 +108,12 @@ def init_session_state():
         st.session_state.current_user_id = None
     if "current_portfolio_id" not in st.session_state:
         st.session_state.current_portfolio_id = None
+    if "ollama_messages" not in st.session_state:
+        st.session_state.ollama_messages = []
+    if "ollama_host" not in st.session_state:
+        st.session_state.ollama_host = default_host()
+    if "ollama_use_news" not in st.session_state:
+        st.session_state.ollama_use_news = True
 
 
 init_session_state()
@@ -210,6 +235,15 @@ def get_current_price_for_ticker(ticker: str) -> float | None:
     return None
 
 
+@st.cache_data(ttl=20, show_spinner=False)
+def cached_ollama_models(host: str):
+    """Lista modelos locais. Erro fica em cache curto para não travar o app se o Ollama estiver fechado."""
+    try:
+        return None, list_models(host)
+    except OllamaError as exc:
+        return str(exc), []
+
+
 def compute_desvio_medio(df: pd.DataFrame) -> float:
     """Desvio médio da carteira: média dos |peso_atual - peso_alvo|."""
     if df is None or df.empty:
@@ -223,6 +257,33 @@ def compute_desvio_medio(df: pd.DataFrame) -> float:
         return 0.0
     target = df["target_weight_pct"]
     return (w_actual - target).abs().mean().round(2)
+
+
+PROMPT_SAUDE = (
+    "Analise a saúde desta carteira: concentração (HHI), desvio dos pesos alvo e diversificação por setor. "
+    "Diga, em ordem, o que priorizar no próximo aporte. Não sugira vendas."
+)
+PROMPT_DESVIOS = (
+    "Liste os ativos mais abaixo e mais acima do peso alvo e explique o efeito disso no próximo aporte."
+)
+PROMPT_REC = (
+    "Comente a recomendação de aporte que está no contexto. "
+    "Diga se ela ataca os maiores desvios e o que ficou de fora."
+)
+PROMPT_SIM = (
+    "Resuma a simulação de aportes do contexto: quanto seria investido e como isso aproxima a carteira do alvo."
+)
+
+
+def _portfolio_tickers(portfolio_df) -> list[str]:
+    if portfolio_df is None or getattr(portfolio_df, "empty", True) or "ticker" not in portfolio_df.columns:
+        return []
+    tickers = []
+    for ticker in portfolio_df["ticker"].astype(str):
+        clean = ticker.strip().upper().removesuffix(".SA")
+        if clean and "TOTAL" not in clean and clean not in tickers:
+            tickers.append(clean)
+    return tickers
 
 
 # -----------------------------------------------------------------------------
@@ -270,24 +331,31 @@ with st.sidebar:
     info_icon("Carregue um CSV no formato do modelo, ajuste aporte e meses, salve no banco ou execute a simulação (apenas visual).")
 
     # Upload CSV
-    uploaded = st.file_uploader("Upload CSV da carteira", type=["csv"], help="CSV com colunas: ticker, sector, risk_level, price, shares, target_weight_pct")
+    uploaded = st.file_uploader(
+        "Upload da carteira (CSV ou Excel)",
+        type=["csv", "xlsx"],
+        help="Colunas: ticker, price, shares, target_weight_pct. Opcionais: sector, risk_level, preco_medio.",
+    )
     if uploaded is not None:
         try:
-            raw = pd.read_csv(uploaded)
+            name = (uploaded.name or "").lower()
+            raw = pd.read_excel(uploaded) if name.endswith(".xlsx") else pd.read_csv(uploaded)
             required = ["ticker", "price", "shares", "target_weight_pct"]
             if all(c in raw.columns for c in required):
                 if "sector" not in raw.columns:
                     raw["sector"] = ""
                 if "risk_level" not in raw.columns:
                     raw["risk_level"] = ""
+                for col in ("sector", "risk_level"):
+                    raw[col] = raw[col].astype("object").where(raw[col].notna(), "").astype(str).replace("nan", "")
                 if "preco_medio" not in raw.columns and "average_price" not in raw.columns:
                     raw["preco_medio"] = raw["price"]
                 st.session_state.portfolio_df = raw
-                st.success("CSV carregado.")
+                st.success("Arquivo carregado.")
             else:
-                st.error("CSV deve conter: ticker, price, shares, target_weight_pct (e opcional: preco_medio)")
+                st.error("O arquivo deve conter: ticker, price, shares, target_weight_pct (e opcional: preco_medio)")
         except Exception as e:
-            st.error(f"Erro ao ler CSV: {e}")
+            st.error(f"Erro ao ler o arquivo: {e}")
 
     # Download modelo
     if TEMPLATE_CSV.exists():
@@ -381,6 +449,15 @@ with st.sidebar:
             refresh_portfolio_prices(force=True)
         st.rerun()
 
+    st.divider()
+    _side_host = (st.session_state.get("ollama_host") or default_host()).strip()
+    _side_error, _side_installed = cached_ollama_models(_side_host)
+    _side_chat = chat_models(_side_installed)
+    if _side_error or not _side_chat:
+        st.caption("Ollama indisponível. Carteira, aporte e simulação seguem neste computador.")
+    else:
+        st.caption(f"Ollama conectado · {default_model(_side_chat)}")
+
 
 # -----------------------------------------------------------------------------
 # Auto-refresh de cotações (se passou do intervalo)
@@ -395,17 +472,25 @@ if _df_for_refresh is not None and not _df_for_refresh.empty:
             refresh_portfolio_prices(force=True)
 
 
+if st.session_state.get("ollama_pending"):
+    _banner_host = (st.session_state.get("ollama_host") or default_host()).strip()
+    _banner_error, _banner_installed = cached_ollama_models(_banner_host)
+    if _banner_error is None and chat_models(_banner_installed):
+        st.info("A leitura está sendo gerada na aba Assistente.")
+
+
 # -----------------------------------------------------------------------------
 # Tabs principais
 # -----------------------------------------------------------------------------
 
-tab_inicio, tab_carteira, tab_recomendacao, tab_registrar, tab_simulacao, tab_patrimonio, tab_config = st.tabs([
+tab_inicio, tab_carteira, tab_recomendacao, tab_registrar, tab_simulacao, tab_patrimonio, tab_assistente, tab_config = st.tabs([
     "Início",
     "Carteira",
     "Recomendação de aporte",
     "Registrar aporte",
     "Simulação",
     "Patrimônio",
+    "Assistente",
     "Configuração",
 ])
 
@@ -476,11 +561,31 @@ with tab_inicio:
                     color="gap_pct", color_continuous_scale="RdYlGn", color_continuous_midpoint=0)
                 fig_atencao.update_traces(hovertemplate="Setor: %{x}<br>Desvio: %{y:.2f}%")
                 st.plotly_chart(fig_atencao, width="stretch")
-            setor_mais_abaixo = by_sector.iloc[0]
+            preferidos = df_sec[
+                ~df_sec["risk_level"].astype(str).str.strip().str.lower().eq("alto")
+            ] if "risk_level" in df_sec.columns else df_sec
+            if preferidos.empty:
+                preferidos = df_sec
+            by_pref = preferidos.groupby("sector", as_index=False).agg({"_value": "sum", "target_weight_pct": "sum"})
+            pref_total = by_pref["_value"].sum()
+            by_pref["gap_pct"] = (by_pref["_value"] / pref_total * 100 - by_pref["target_weight_pct"]).round(2)
+            by_pref = by_pref.sort_values("gap_pct", ascending=True)
+            setor_mais_abaixo = by_pref.iloc[0]
             if setor_mais_abaixo["gap_pct"] < 0:
                 st.success(f"**Priorize o setor {setor_mais_abaixo['sector']}** no próximo aporte (desvio {setor_mais_abaixo['gap_pct']:.2f}%).")
             else:
                 st.info("Carteira equilibrada por setor no momento.")
+            if "risk_level" in df_sec.columns and df_sec["risk_level"].astype(str).str.strip().str.lower().eq("alto").any():
+                baixos = df_sec.loc[
+                    df_sec["risk_level"].astype(str).str.strip().str.lower().eq("alto"), "ticker"
+                ].astype(str).tolist()
+                st.caption("Baixa prioridade (risco Alto, fora do aporte automático): " + ", ".join(baixos) + ".")
+        _inicio_host = (st.session_state.get("ollama_host") or default_host()).strip()
+        _inicio_error, _inicio_installed = cached_ollama_models(_inicio_host)
+        if _inicio_error is None and chat_models(_inicio_installed):
+            if st.button("Ler a carteira com o assistente", key="inicio_ler_assistente"):
+                st.session_state.ollama_pending = PROMPT_SAUDE
+                st.rerun()
     else:
         st.info("**Próximo passo:** Carregue um CSV pela sidebar (botão \"Baixar CSV modelo\" para o formato) e clique em **Salvar carteira no banco**, ou vá em **Registrar aporte** para cadastrar ativos um a um.")
 
@@ -1246,6 +1351,12 @@ with tab_recomendacao:
     )
     st.caption("Com base na carteira real e nos pesos alvo, a recomendação prioriza ativos que estão mais abaixo do peso desejado.")
     df_real = get_real_portfolio_df()
+    if df_real is not None and not df_real.empty and "risk_level" in df_real.columns:
+        baixos = df_real.loc[
+            df_real["risk_level"].astype(str).str.strip().str.lower().eq("alto"), "ticker"
+        ].astype(str).tolist()
+        if baixos:
+            st.caption("Fora do aporte automático (risco Alto): " + ", ".join(baixos) + ".")
     if df_real is None or df_real.empty:
         st.info("Carregue e salve a carteira no banco (ou selecione uma carteira com ativos) para usar a recomendação de aporte.")
     else:
@@ -1317,3 +1428,272 @@ with tab_recomendacao:
             )
             fig_rec.update_traces(hovertemplate="Ticker: %{x}<br>Valor: R$ %{y:,.2f}")
             st.plotly_chart(fig_rec, use_container_width=True)
+            _rec_host = (st.session_state.get("ollama_host") or default_host()).strip()
+            _rec_error, _rec_installed = cached_ollama_models(_rec_host)
+            if _rec_error is None and chat_models(_rec_installed):
+                if st.button("Comentar com o assistente", key="rec_comentar_assistente"):
+                    st.session_state.ollama_pending = PROMPT_REC
+                    st.rerun()
+
+
+def _ollama_model_label(name: str, models: list[dict]) -> str:
+    for model in models:
+        if model.get("name") == name and model.get("size"):
+            return f"{name} ({model['size'] / (1024 ** 3):.1f} GB)"
+    return name
+
+
+def _stream_ollama_reply(
+    host: str,
+    model: str,
+    history: list[dict],
+    think: bool,
+    portfolio_df,
+    aporte_mensal: float,
+    numero_meses: int,
+    query: str,
+    use_news: bool,
+) -> str:
+    """Mostra a resposta em streaming e devolve o texto final."""
+    pid = get_current_portfolio_id()
+    goal_value, goal_date = (None, None)
+    if pid is not None:
+        goal_value, goal_date = get_goal(pid, DB_PATH)
+    buys = None
+    last_month = None
+    snapshots = st.session_state.snapshots or {}
+    if snapshots:
+        last_month = max(snapshots.keys(), key=lambda x: int(str(x).split("_")[1]))
+        month_df = snapshots[last_month]
+        if "buy_shares" in month_df.columns:
+            buys = month_df.loc[month_df["buy_shares"] > 0, ["ticker", "buy_shares", "value_to_invest"]].copy()
+            buys = buys[~buys["ticker"].astype(str).str.contains("TOTAL", na=False)]
+    snippets: list[dict] = []
+    research_notes = ""
+    with st.chat_message("assistant"):
+        status = st.status("Preparando a leitura…", expanded=False)
+        if use_news:
+            tickers = _portfolio_tickers(portfolio_df)
+            status.update(label="Atualizando notícias da carteira…", state="running")
+            try:
+                refresh_news(tickers)
+                error, installed = cached_ollama_models(host)
+                embed_name = None if error else embedding_model(installed)
+                if embed_name:
+                    status.update(label="Indexando notícias…", state="running")
+                    embed_missing(host, embed_name)
+                snippets = retrieve(query, tickers, host=host, embed_model=embed_name)
+                research_notes = format_snippets(snippets)
+            except Exception:
+                snippets = []
+                research_notes = format_snippets([])
+        context = build_portfolio_context(
+            portfolio_df,
+            recommendation=st.session_state.get("_rec_aporte_df"),
+            recommendation_budget=st.session_state.get("_rec_aporte_valor"),
+            recommendation_total=st.session_state.get("_rec_aporte_total"),
+            simulation_summary=st.session_state.resumo_mensal,
+            simulation_last_month=last_month,
+            simulation_buys=buys,
+            goal_value=goal_value,
+            goal_date=goal_date,
+            aporte_mensal=aporte_mensal,
+            numero_meses=numero_meses,
+            research_notes=research_notes or None,
+        )
+        messages = build_messages(history, context)
+        thinking_parts: list[str] = []
+        answer_parts: list[str] = []
+        status.update(label="Consultando o Ollama…", state="running")
+        think_slot = st.empty()
+        answer_slot = st.empty()
+        try:
+            for kind, piece in iter_chat(host, model, messages, think=think):
+                if kind == "thinking":
+                    thinking_parts.append(piece)
+                    status.update(label="Raciocinando…", state="running")
+                    with think_slot.container():
+                        with st.expander("Raciocínio", expanded=False):
+                            st.markdown("".join(thinking_parts))
+                else:
+                    answer_parts.append(piece)
+                    status.update(label=f"Respondendo com {model}…", state="running")
+                    answer_slot.markdown("".join(answer_parts))
+            text = "".join(answer_parts).strip()
+            if not text:
+                text = "O modelo não devolveu texto."
+            sources = format_sources_markdown(snippets)
+            if sources:
+                text = text + "\n" + sources
+            if not answer_parts and not sources:
+                answer_slot.warning(text)
+            else:
+                answer_slot.markdown(text)
+            status.update(label="Resposta pronta", state="complete", expanded=False)
+            return text
+        except OllamaError as exc:
+            status.update(label="Falha ao consultar o Ollama", state="error")
+            partial = "".join(answer_parts).strip()
+            text = f"{partial}\n\nInterrompido: {exc}".strip() if partial else f"Não consegui consultar o Ollama. {exc}"
+            sources = format_sources_markdown(snippets)
+            if sources:
+                text = text + "\n" + sources
+            answer_slot.markdown(text)
+            return text
+
+
+# ----- Tab: Assistente (Ollama local) -----
+with tab_assistente:
+    section_title(
+        "Assistente",
+        "Comentários sobre a carteira usando um modelo do Ollama na sua máquina.",
+    )
+    st.caption(
+        "Os números da carteira ficam neste computador. Com o Ollama aberto, o modelo comenta pesos, desvios, "
+        "recomendação e simulação. Notícias, se ligadas, vêm do Google Notícias e do Yahoo e ficam no banco local. "
+        "A leitura não é recomendação de investimento."
+    )
+
+    with st.expander("Conexão", expanded=False):
+        st.text_input(
+            "Host do Ollama",
+            key="ollama_host",
+            help="Padrão: http://127.0.0.1:11434. Também vale a variável de ambiente OLLAMA_HOST.",
+        )
+        st.checkbox(
+            "Mostrar raciocínio do modelo",
+            key="ollama_think",
+            help="Mais lento. Útil em modelos como qwen3, que separam o raciocínio da resposta.",
+        )
+        st.checkbox(
+            "Incluir notícias da carteira",
+            key="ollama_use_news",
+            help="Busca no Yahoo e no cache local. Sem modelo de embedding, usa ticker e as palavras da pergunta.",
+        )
+        if st.button("Atualizar lista de modelos", key="ollama_refresh"):
+            cached_ollama_models.clear()
+            st.rerun()
+
+    ollama_host = (st.session_state.get("ollama_host") or default_host()).strip()
+    ollama_error, ollama_installed = cached_ollama_models(ollama_host)
+    ollama_chat = chat_models(ollama_installed)
+    ollama_names = [m["name"] for m in ollama_chat]
+    ready = ollama_error is None and bool(ollama_names)
+
+    if ollama_error:
+        st.error(ollama_error)
+    elif not ollama_names:
+        st.warning("Ollama respondeu, mas não há modelo de chat instalado. Modelos só de embedding ficam de fora.")
+    else:
+        if st.session_state.get("ollama_model") not in ollama_names:
+            st.session_state.ollama_model = default_model(ollama_chat)
+        # index 0 só entra se a sessão ainda não tiver modelo; o valor real vem de ollama_model.
+        st.selectbox(
+            "Modelo",
+            ollama_names,
+            index=0,
+            key="ollama_model",
+            format_func=lambda name: _ollama_model_label(name, ollama_chat),
+            help="qwen3:14b é o padrão para comentário da carteira em português. Modelos coder continuam disponíveis.",
+        )
+
+    df_assistente = get_real_display_df()
+    has_portfolio = df_assistente is not None and not df_assistente.empty
+    has_rec = st.session_state.get("_rec_aporte_df") is not None and not st.session_state.get("_rec_aporte_df").empty
+    has_sim = bool(st.session_state.snapshots) and st.session_state.resumo_mensal is not None
+    if not has_portfolio:
+        st.info("Carteira vazia. O assistente responde, mas não tem números para analisar até você carregar ativos.")
+
+    news_tickers = _portfolio_tickers(df_assistente)
+    with st.expander("Notícias em cache", expanded=False):
+        st.caption("Manchetes do Google Notícias e do Yahoo, guardadas no banco local. O modelo só as usa com o Ollama aberto e a opção ligada.")
+        if st.button("Atualizar notícias", key="news_refresh", disabled=not news_tickers):
+            with st.spinner("Buscando notícias no Yahoo…"):
+                inserted = refresh_news(news_tickers, force=True)
+                indexed = 0
+                if ready:
+                    embed_name = embedding_model(ollama_installed)
+                    if embed_name:
+                        indexed = embed_missing(ollama_host, embed_name)
+            st.success(f"{inserted} manchetes atualizadas no cache." + (f" {indexed} trechos indexados." if indexed else ""))
+        recent = list_recent(news_tickers)
+        if recent:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "ticker": item["ticker"],
+                            "data": (item["published_at"] or "")[:10],
+                            "título": item["title"],
+                            "fonte": item["publisher"],
+                        }
+                        for item in recent
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+        else:
+            st.caption("Nenhuma notícia em cache. Atualizar notícias funciona mesmo com o Ollama fechado.")
+
+    c1, c2, c3, c4 = st.columns(4)
+    if c1.button("Saúde da carteira", disabled=not ready or not has_portfolio, key="ollama_q_saude"):
+        st.session_state.ollama_pending = PROMPT_SAUDE
+        st.rerun()
+    if c2.button("Maiores desvios", disabled=not ready or not has_portfolio, key="ollama_q_desvios"):
+        st.session_state.ollama_pending = PROMPT_DESVIOS
+        st.rerun()
+    if c3.button("Comentar recomendação", disabled=not ready or not has_rec, key="ollama_q_rec"):
+        st.session_state.ollama_pending = PROMPT_REC
+        st.rerun()
+    if c4.button("Comentar simulação", disabled=not ready or not has_sim, key="ollama_q_sim"):
+        st.session_state.ollama_pending = PROMPT_SIM
+        st.rerun()
+
+    with st.form("ollama_ask", clear_on_submit=True):
+        draft = st.text_input(
+            "Pergunta",
+            placeholder="Ex.: qual setor está mais abaixo do alvo?",
+            disabled=not ready,
+        )
+        submitted = st.form_submit_button("Enviar", disabled=not ready)
+    if submitted:
+        text = (draft or "").strip()
+        if not text:
+            st.warning("Escreva uma pergunta.")
+        else:
+            st.session_state.ollama_pending = text
+            st.rerun()
+    if st.button("Limpar conversa", key="ollama_clear"):
+        st.session_state.ollama_messages = []
+        st.session_state.pop("ollama_pending", None)
+        st.rerun()
+
+    pending = st.session_state.get("ollama_pending")
+    if pending and ready:
+        st.session_state.pop("ollama_pending", None)
+    elif pending and not ready:
+        st.warning("Ollama indisponível. A pergunta fica guardada até ele voltar.")
+    for message in st.session_state.ollama_messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    if pending and ready:
+        st.session_state.ollama_messages.append({"role": "user", "content": pending})
+        with st.chat_message("user"):
+            st.markdown(pending)
+        answer = _stream_ollama_reply(
+            host=ollama_host,
+            model=st.session_state.ollama_model,
+            history=st.session_state.ollama_messages,
+            think=bool(st.session_state.get("ollama_think")),
+            portfolio_df=df_assistente,
+            aporte_mensal=aporte_mensal,
+            numero_meses=int(numero_meses),
+            query=pending,
+            use_news=bool(st.session_state.get("ollama_use_news")),
+        )
+        if answer:
+            st.session_state.ollama_messages.append({"role": "assistant", "content": answer})
+        if len(st.session_state.ollama_messages) > 16:
+            st.session_state.ollama_messages = st.session_state.ollama_messages[-16:]
